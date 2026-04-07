@@ -45,6 +45,32 @@ function hasLegacyMatrixAccountPrivateNetworkAliases(value: unknown): boolean {
   );
 }
 
+/**
+ * True when the stored password is a plain string literal (not a SecretRef).
+ * SecretRefs represent explicit env-var / external-provider auth workflows and
+ * should not trigger the "cleartext password persisted" warning — but bare
+ * strings can linger from onboarding placeholders and break channels silently
+ * when the homeserver rotates access tokens.
+ */
+function isClearTextPasswordString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function hasClearTextMatrixPasswordAtChannelLevel(value: unknown): boolean {
+  const matrix = isRecord(value) ? value : null;
+  return Boolean(matrix && isClearTextPasswordString(matrix.password));
+}
+
+function hasClearTextMatrixPasswordOnAnyAccount(value: unknown): boolean {
+  const accounts = isRecord(value) ? value : null;
+  if (!accounts) {
+    return false;
+  }
+  return Object.values(accounts).some(
+    (account) => isRecord(account) && isClearTextPasswordString(account.password),
+  );
+}
+
 function normalizeMatrixRoomAllowAliases(params: {
   rooms: Record<string, unknown>;
   pathPrefix: string;
@@ -101,6 +127,18 @@ export const legacyConfigRules: ChannelDoctorLegacyConfigRule[] = [
     message:
       'channels.matrix.accounts.<id>.{groups,rooms}.<room>.allow is legacy; use channels.matrix.accounts.<id>.{groups,rooms}.<room>.enabled instead. Run "openclaw doctor --fix".',
     match: hasLegacyMatrixAccountRoomAllowAliases,
+  },
+  {
+    path: ["channels", "matrix"],
+    message:
+      "channels.matrix.password is a persistent cleartext credential in openclaw.json. Matrix passwords should be exchanged for an access token on first login and scrubbed. Re-run `openclaw configure --channel matrix`, or set MATRIX_ACCESS_TOKEN, or use a SecretRef.",
+    match: hasClearTextMatrixPasswordAtChannelLevel,
+  },
+  {
+    path: ["channels", "matrix", "accounts"],
+    message:
+      "channels.matrix.accounts.<id>.password is a persistent cleartext credential in openclaw.json. Matrix passwords should be exchanged for an access token on first login and scrubbed. Re-run `openclaw configure --channel matrix --account <id>`, or set MATRIX_<ID>_ACCESS_TOKEN, or use a SecretRef. Token rotation on the homeserver will silently break channels whose login relies on a stored cleartext password.",
+    match: hasClearTextMatrixPasswordOnAnyAccount,
   },
 ];
 

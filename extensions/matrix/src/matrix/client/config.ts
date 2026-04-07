@@ -16,6 +16,7 @@ import {
   listNormalizedMatrixAccountIds,
 } from "../account-config.js";
 import { resolveMatrixConfigFieldPath } from "../config-paths.js";
+import { updateMatrixAccountConfig } from "../config-update.js";
 import type { MatrixStoredCredentials } from "../credentials-read.js";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -761,6 +762,46 @@ export function resolveMatrixAuthContext(params?: {
   };
 }
 
+/**
+ * Scrub a cleartext password literal from `channels.matrix.accounts.<id>.password`
+ * (or the top-level `channels.matrix.password` for the implicit default account)
+ * after a successful login. SecretRefs are left alone so env-var auth workflows
+ * are not disrupted.
+ *
+ * Failures are swallowed: an auth path must not fail just because config write
+ * is temporarily unavailable (read-only FS, concurrent write, etc).
+ */
+async function scrubPersistedCleartextMatrixPassword(params: { accountId: string }): Promise<void> {
+  try {
+    const runtime = getMatrixRuntime();
+    const cfg = runtime.config.loadConfig() as CoreConfig;
+    const normalizedAccountId = normalizeAccountId(params.accountId);
+    const existingAccount = findMatrixAccountConfig(cfg, normalizedAccountId);
+    const basePassword = resolveMatrixBaseConfig(cfg).password;
+
+    const accountPassword = existingAccount
+      ? (existingAccount as { password?: unknown }).password
+      : undefined;
+    // Only scrub when the stored value is a literal string — SecretRefs
+    // represent an explicit env-var / external-provider contract the user
+    // asked for, and we should not silently mutate those.
+    const accountHasCleartext = typeof accountPassword === "string" && accountPassword.length > 0;
+    const baseHasCleartext =
+      typeof basePassword === "string" &&
+      basePassword.length > 0 &&
+      normalizedAccountId === DEFAULT_ACCOUNT_ID;
+
+    if (!accountHasCleartext && !baseHasCleartext) {
+      return;
+    }
+
+    const next = updateMatrixAccountConfig(cfg, normalizedAccountId, { password: null });
+    await runtime.config.writeConfigFile(next as never);
+  } catch {
+    // Best-effort: never fail a login because we couldn't rewrite the config.
+  }
+}
+
 export async function resolveMatrixAuth(params?: {
   cfg?: CoreConfig;
   env?: NodeJS.ProcessEnv;
@@ -954,6 +995,12 @@ export async function resolveMatrixAuth(params?: {
     env,
     accountId,
   );
+
+  // Password is a one-shot bootstrap credential: we have just exchanged it for a
+  // persistent access token, so scrub the cleartext from the user's config file
+  // to prevent the channel from re-running a placeholder password login on the
+  // next token invalidation. SecretRefs (env-var based auth) are preserved.
+  await scrubPersistedCleartextMatrixPassword({ accountId });
 
   return auth;
 }
